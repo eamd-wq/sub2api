@@ -56,10 +56,11 @@
       </div>
 
       <div v-if="isOpenAIAccount" class="space-y-1.5">
-        <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+        <label for="account-test-mode" class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ t('admin.accounts.openai.testMode') }}
         </label>
         <Select
+          id="account-test-mode"
           v-model="testMode"
           :options="openAITestModeOptions"
           :disabled="status === 'connecting'"
@@ -251,7 +252,7 @@ import { Icon } from '@/components/icons'
 import { useClipboard } from '@/composables/useClipboard'
 import { buildApiUrl } from '@/api/client'
 import { adminAPI } from '@/api/admin'
-import type { Account, ClaudeModel } from '@/types'
+import type { Account, ClaudeModel, AccountTestMode } from '@/types'
 
 const { t } = useI18n()
 const { copyToClipboard } = useClipboard()
@@ -266,7 +267,7 @@ interface PreviewImage {
   mimeType?: string
 }
 
-const props = defineProps<{
+const { show, account } = defineProps<{
   show: boolean
   account: Account | null
 }>()
@@ -286,10 +287,15 @@ const testPrompt = ref('')
 const loadingModels = ref(false)
 let abortController: AbortController | null = null
 const generatedImages = ref<PreviewImage[]>([])
-const testMode = ref<'default' | 'compact'>('default')
-const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
+// 当前探测接口独立于账号的正式转发配置。
+const testMode = ref<AccountTestMode>('default')
+const isOpenAIAccount = computed(() => account?.platform === 'openai')
 const openAITestModeOptions = computed(() => [
   { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
+  { value: 'responses', label: t('admin.accounts.openai.testModeResponses') },
+  ...(account?.type === 'apikey'
+    ? [{ value: 'chat_completions', label: t('admin.accounts.openai.testModeChatCompletions') }]
+    : []),
   { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
 ])
 const previewImageUrl = ref('')
@@ -298,13 +304,13 @@ const supportsGeminiImageTest = computed(() => {
   const modelID = selectedModelId.value.toLowerCase()
   if (!modelID.startsWith('gemini-') || !modelID.includes('-image')) return false
 
-  return props.account?.platform === 'gemini' || props.account?.platform === 'antigravity'
+  return account?.platform === 'gemini' || account?.platform === 'antigravity'
 })
 
 const supportsOpenAIImageTest = computed(() => {
   const modelID = selectedModelId.value.toLowerCase()
   if (!modelID.startsWith('gpt-image-')) return false
-  return props.account?.platform === 'openai'
+  return account?.platform === 'openai'
 })
 
 const supportsImageTest = computed(() => supportsGeminiImageTest.value || supportsOpenAIImageTest.value)
@@ -322,9 +328,9 @@ const sortTestModels = (models: ClaudeModel[]) => {
 
 // Load available models when modal opens
 watch(
-  () => props.show,
+  () => show,
   async (newVal) => {
-    if (newVal && props.account) {
+    if (newVal && account) {
       testPrompt.value = ''
       testMode.value = 'default'
       resetState()
@@ -342,18 +348,18 @@ watch(selectedModelId, () => {
 })
 
 const loadAvailableModels = async () => {
-  if (!props.account) return
+  if (!account) return
 
   loadingModels.value = true
   selectedModelId.value = '' // Reset selection before loading
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
@@ -405,12 +411,12 @@ const scrollToBottom = async () => {
 }
 
 const startTest = async () => {
-  if (!props.account || !selectedModelId.value) return
+  if (!account || !selectedModelId.value) return
 
   resetState()
   status.value = 'connecting'
-  addLine(t('admin.accounts.startingTestForAccount', { name: props.account.name }), 'text-blue-400')
-  addLine(t('admin.accounts.testAccountTypeLabel', { type: props.account.type }), 'text-gray-400')
+  addLine(t('admin.accounts.startingTestForAccount', { name: account.name }), 'text-blue-400')
+  addLine(t('admin.accounts.testAccountTypeLabel', { type: account.type }), 'text-gray-400')
   addLine('', 'text-gray-300')
 
   abortStream()
@@ -419,7 +425,7 @@ const startTest = async () => {
 
   try {
     // Use the configured API base; EventSource does not support POST.
-    const url = buildApiUrl(`/admin/accounts/${props.account.id}/test`)
+    const url = buildApiUrl(`/admin/accounts/${account.id}/test`)
 
     // Use fetch with streaming for SSE since EventSource doesn't support POST
     const response = await fetch(url, {

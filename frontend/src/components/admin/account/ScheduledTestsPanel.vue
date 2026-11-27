@@ -40,6 +40,17 @@
               :searchable="modelOptions.length > 5"
             />
           </div>
+          <div v-if="accountPlatform === 'openai'">
+            <label for="scheduled-test-new-mode" class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+              {{ t('admin.accounts.openai.testMode') }}
+            </label>
+            <Select
+              id="scheduled-test-new-mode"
+              v-model="newPlan.mode"
+              :options="testModeOptions"
+              :disabled="creating"
+            />
+          </div>
           <div>
             <label class="mb-1 flex items-center gap-1 text-xs font-medium text-gray-600 dark:text-gray-400">
               {{ t('admin.scheduledTests.cronExpression') }}
@@ -160,6 +171,7 @@
               <div class="min-w-0">
                 <div class="text-sm font-medium text-gray-900 dark:text-gray-100">
                   {{ plan.model_id }}
+                  <span v-if="accountPlatform === 'openai'" class="ml-2 text-xs font-normal text-gray-500">{{ testModeLabel(plan.mode) }}</span>
                 </div>
                 <div class="mt-0.5 font-mono text-xs text-gray-500 dark:text-gray-400">
                   {{ plan.cron_expression }}
@@ -248,6 +260,17 @@
                   :options="modelOptions"
                   :placeholder="t('admin.scheduledTests.model')"
                   :searchable="modelOptions.length > 5"
+                />
+              </div>
+              <div v-if="accountPlatform === 'openai'">
+                <label :for="'scheduled-test-edit-mode-' + plan.id" class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">
+                  {{ t('admin.accounts.openai.testMode') }}
+                </label>
+                <Select
+                  :id="'scheduled-test-edit-mode-' + plan.id"
+                  v-model="editForm.mode"
+                  :options="testModeOptions"
+                  :disabled="updating"
                 />
               </div>
               <div>
@@ -463,7 +486,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, onBeforeUnmount } from 'vue'
+import { computed, ref, reactive, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -475,13 +498,15 @@ import { Icon } from '@/components/icons'
 import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/format'
-import type { ScheduledTestPlan, ScheduledTestResult } from '@/types'
+import type { ScheduledTestPlan, ScheduledTestResult, ScheduledTestMode } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const props = defineProps<{
+const { show, accountId, accountPlatform, accountType, modelOptions } = defineProps<{
   show: boolean
+  accountPlatform?: string
+  accountType?: string
   accountId: number | null
   modelOptions: SelectOption[]
 }>()
@@ -489,6 +514,17 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
 }>()
+
+// 协议只决定定时探测的接口，不修改账号的转发设置。
+const testModeOptions = computed(() => [
+  { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
+  { value: 'responses', label: t('admin.accounts.openai.testModeResponses') },
+  ...(accountType === 'apikey'
+    ? [{ value: 'chat_completions', label: t('admin.accounts.openai.testModeChatCompletions') }]
+    : [])
+])
+const testModeLabel = (mode?: ScheduledTestMode) =>
+  testModeOptions.value.find((option) => option.value === (mode || 'default'))?.label || mode
 
 // State
 const loading = ref(false)
@@ -512,6 +548,7 @@ const editingPlanId = ref<number | null>(null)
 const updating = ref(false)
 const editForm = reactive({
   model_id: '' as string,
+  mode: 'default' as ScheduledTestMode,
   cron_expression: '' as string,
   max_results: '100' as string,
   enabled: true,
@@ -520,6 +557,7 @@ const editForm = reactive({
 
 const newPlan = reactive({
   model_id: '' as string,
+  mode: 'default' as ScheduledTestMode,
   cron_expression: '' as string,
   max_results: '100' as string,
   enabled: true,
@@ -528,6 +566,7 @@ const newPlan = reactive({
 
 const resetNewPlan = () => {
   newPlan.model_id = ''
+  newPlan.mode = 'default'
   newPlan.cron_expression = ''
   newPlan.max_results = '100'
   newPlan.enabled = true
@@ -536,9 +575,9 @@ const resetNewPlan = () => {
 
 // Load plans when dialog opens
 watch(
-  () => props.show,
+  () => show,
   async (visible) => {
-    if (visible && props.accountId) {
+    if (visible && accountId) {
       await loadPlans()
     } else {
       plans.value = []
@@ -552,10 +591,10 @@ watch(
 )
 
 const loadPlans = async () => {
-  if (!props.accountId) return
+  if (!accountId) return
   loading.value = true
   try {
-    plans.value = await adminAPI.scheduledTests.listByAccount(props.accountId)
+    plans.value = await adminAPI.scheduledTests.listByAccount(accountId)
   } catch (error: any) {
     appStore.showError(error?.message || 'Failed to load plans')
   } finally {
@@ -564,13 +603,14 @@ const loadPlans = async () => {
 }
 
 const handleCreate = async () => {
-  if (!props.accountId || !newPlan.model_id || !newPlan.cron_expression) return
+  if (!accountId || !newPlan.model_id || !newPlan.cron_expression) return
   creating.value = true
   try {
     const maxResults = Number(newPlan.max_results) || 100
     await adminAPI.scheduledTests.create({
-      account_id: props.accountId,
+      account_id: accountId,
       model_id: newPlan.model_id,
+      mode: newPlan.mode,
       cron_expression: newPlan.cron_expression,
       enabled: newPlan.enabled,
       max_results: maxResults,
@@ -603,6 +643,7 @@ const handleToggleEnabled = async (plan: ScheduledTestPlan, enabled: boolean) =>
 const startEdit = (plan: ScheduledTestPlan) => {
   editingPlanId.value = plan.id
   editForm.model_id = plan.model_id
+  editForm.mode = plan.mode || 'default'
   editForm.cron_expression = plan.cron_expression
   editForm.max_results = String(plan.max_results)
   editForm.enabled = plan.enabled
@@ -619,6 +660,7 @@ const handleEdit = async () => {
   try {
     const updated = await adminAPI.scheduledTests.update(editingPlanId.value, {
       model_id: editForm.model_id,
+      mode: editForm.mode,
       cron_expression: editForm.cron_expression,
       max_results: Number(editForm.max_results) || 100,
       enabled: editForm.enabled,

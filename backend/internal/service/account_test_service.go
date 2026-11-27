@@ -369,6 +369,10 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
 	bindAccountTestPlatform(c, account)
+	requestedMode := normalizeAccountTestMode(mode)
+	if (requestedMode == AccountTestModeResponses || requestedMode == AccountTestModeChatCompletions) && !account.IsOpenAI() {
+		return s.sendErrorAndEnd(c, "Explicit Responses or Chat Completions tests require an OpenAI-compatible account")
+	}
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
 	// interactions, but intentionally do not send their placeholder credentials
@@ -818,6 +822,9 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// Route to image generation test if an image model is selected
 	if isOpenAIImageModel(testModelID) {
+		if mode == AccountTestModeResponses || mode == AccountTestModeChatCompletions {
+			return s.sendErrorAndEnd(c, "Explicit text protocol tests require a text model; use automatic mode for image generation")
+		}
 		imagePrompt := strings.TrimSpace(prompt)
 		if imagePrompt == "" {
 			imagePrompt = defaultOpenAIImageTestPrompt
@@ -835,6 +842,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.sendErrorAndEnd(c, err.Error())
 		}
 		credentialAccount = resolved
+	}
+
+	// 显式测试协议只影响本次探测，不改写账号能力缓存；OAuth 仅支持 Responses。
+	if mode == AccountTestModeChatCompletions && credentialAccount.Type != AccountTypeAPIKey {
+		return s.sendErrorAndEnd(c, "Chat Completions tests require an API key account")
 	}
 
 	// Determine authentication method and API URL
@@ -869,7 +881,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
 		}
-		if !openai_compat.ShouldUseResponsesAPI(account.Extra) {
+		if mode == AccountTestModeChatCompletions || (mode == AccountTestModeDefault && !openai_compat.ShouldUseResponsesAPI(account.Extra)) {
 			return s.testOpenAIChatCompletionsConnection(c, account, testModelID, prompt, normalizedBaseURL, authToken)
 		}
 		apiURL = buildOpenAIResponsesURLForPlatform(credentialAccount.Platform, normalizedBaseURL)
@@ -898,6 +910,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if !agentIdentityTaskRecoveryWasTried(ctx) {
 		s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 	}
+	s.sendEvent(c, TestEvent{Type: "status", Text: "正在通过 /v1/responses 测试连接"})
 
 	req, err := http.NewRequestWithContext(ctx, "POST", apiURL, bytes.NewReader(payloadBytes))
 	if err != nil {
@@ -3293,15 +3306,19 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
-func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*ScheduledTestResult, error) {
+func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string, modes ...string) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
+	mode := AccountTestModeDefault
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
 
 	w := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(w)
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 	ginCtx.Set(accountTestBackgroundKey, true)
 
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", AccountTestModeDefault)
+	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, "", mode)
 
 	finishedAt := time.Now()
 	body := w.Body.String()

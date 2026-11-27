@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	// AccountTestModeDefault drives the standard /responses connection test.
-	AccountTestModeDefault = "default"
+	// AccountTestModeDefault follows the account's configured protocol.
+	AccountTestModeDefault         = "default"
+	AccountTestModeResponses       = "responses"
+	AccountTestModeChatCompletions = "chat_completions"
 	// AccountTestModeCompact drives the remote-compaction probe test
 	// (native v2: streaming /responses with a compaction_trigger input item).
 	AccountTestModeCompact = "compact"
@@ -17,6 +19,10 @@ const (
 
 func normalizeAccountTestMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case AccountTestModeResponses:
+		return AccountTestModeResponses
+	case AccountTestModeChatCompletions:
+		return AccountTestModeChatCompletions
 	case AccountTestModeCompact:
 		return AccountTestModeCompact
 	default:

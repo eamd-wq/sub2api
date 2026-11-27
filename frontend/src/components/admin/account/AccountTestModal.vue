@@ -71,10 +71,11 @@
       </div>
 
       <div v-if="isOpenAIAccount" class="space-y-1.5">
-        <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+        <label for="account-test-mode" class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ t('admin.accounts.openai.testMode') }}
         </label>
         <Select
+          id="account-test-mode"
           v-model="testMode"
           :options="openAITestModeOptions"
           :disabled="status === 'connecting'"
@@ -375,7 +376,7 @@ import { useClipboard } from '@/composables/useClipboard'
 import { buildApiUrl } from '@/api/client'
 import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
 import { adminAPI } from '@/api/admin'
-import type { Account, ClaudeModel } from '@/types'
+import type { Account, ClaudeModel, AccountTestMode } from '@/types'
 
 const { t } = useI18n()
 const { copyToClipboard } = useClipboard()
@@ -390,7 +391,7 @@ interface PreviewMedia {
   mimeType?: string
 }
 
-const props = defineProps<{
+const { show, account } = defineProps<{
   show: boolean
   account: Account | null
 }>()
@@ -413,7 +414,8 @@ const generatedImages = ref<PreviewMedia[]>([])
 const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
 const previewImageUrl = ref('')
-const testMode = ref<'default' | 'compact'>('default')
+// 当前探测接口独立于账号的正式转发配置。
+const testMode = ref<AccountTestMode>('default')
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const uploadImageDataURL = ref('')
 const uploadImagePreview = ref('')
@@ -422,10 +424,14 @@ const uploadAudioDataURL = ref('')
 const uploadAudioName = ref('')
 const imageFileInput = ref<HTMLInputElement | null>(null)
 const audioFileInput = ref<HTMLInputElement | null>(null)
-const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
-const isGrokAccount = computed(() => props.account?.platform === 'grok')
+const isOpenAIAccount = computed(() => account?.platform === 'openai')
+const isGrokAccount = computed(() => account?.platform === 'grok')
 const openAITestModeOptions = computed(() => [
   { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
+  { value: 'responses', label: t('admin.accounts.openai.testModeResponses') },
+  ...(account?.type === 'apikey'
+    ? [{ value: 'chat_completions', label: t('admin.accounts.openai.testModeChatCompletions') }]
+    : []),
   { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
 ])
 const grokTestModeOptions = computed(() => [
@@ -442,13 +448,13 @@ const supportsGeminiImageTest = computed(() => {
   const modelID = selectedModelId.value.toLowerCase()
   if (!modelID.startsWith('gemini-') || !modelID.includes('-image')) return false
 
-  return props.account?.platform === 'gemini' || props.account?.platform === 'antigravity'
+  return account?.platform === 'gemini' || account?.platform === 'antigravity'
 })
 
 const supportsOpenAIImageTest = computed(() => {
   const modelID = selectedModelId.value.toLowerCase()
   if (!modelID.startsWith('gpt-image-')) return false
-  return props.account?.platform === 'openai'
+  return account?.platform === 'openai'
 })
 
 const isGrokImageModel = (id: string) => {
@@ -734,9 +740,9 @@ const pickDefaultModelForMode = () => {
 }
 
 watch(
-  () => props.show,
+  () => show,
   async (newVal) => {
-    if (newVal && props.account) {
+    if (newVal && account) {
       testPrompt.value = ''
       testMode.value = 'default'
       grokTestMode.value = 'text'
@@ -761,18 +767,18 @@ watch(grokTestMode, () => {
 })
 
 const loadAvailableModels = async () => {
-  if (!props.account) return
+  if (!account) return
 
   loadingModels.value = true
   selectedModelId.value = '' // Reset selection before loading
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
@@ -826,12 +832,12 @@ const scrollToBottom = async () => {
 }
 
 const startTest = async () => {
-  if (!props.account || !canStartTest.value) return
+  if (!account || !canStartTest.value) return
 
   resetState()
   status.value = 'connecting'
-  addLine(t('admin.accounts.startingTestForAccount', { name: props.account.name }), 'text-blue-400')
-  addLine(t('admin.accounts.testAccountTypeLabel', { type: props.account.type }), 'text-gray-400')
+  addLine(t('admin.accounts.startingTestForAccount', { name: account.name }), 'text-blue-400')
+  addLine(t('admin.accounts.testAccountTypeLabel', { type: account.type }), 'text-gray-400')
   if (isGrokAccount.value) {
     const modeLabel =
       grokTestModeOptions.value.find((o) => o.value === grokTestMode.value)?.label || grokTestMode.value
@@ -878,7 +884,7 @@ const startTest = async () => {
     }
 
     // Use the configured API base; EventSource does not support POST.
-    const url = buildApiUrl(`/admin/accounts/${props.account.id}/test`)
+    const url = buildApiUrl(`/admin/accounts/${account.id}/test`)
 
     // Use fetch with streaming for SSE since EventSource doesn't support POST
     const response = await fetch(url, {

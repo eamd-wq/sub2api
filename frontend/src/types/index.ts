@@ -2466,7 +2466,11 @@ export interface TotpLogin2FARequest {
 
 // ==================== Scheduled Test Types ====================
 
+export type AccountTestMode = 'default' | 'responses' | 'chat_completions' | 'compact'
+export type ScheduledTestMode = Exclude<AccountTestMode, 'compact'>
+
 export interface ScheduledTestPlan {
+  mode?: ScheduledTestMode
   id: number
   account_id: number
   model_id: string
@@ -2493,6 +2497,7 @@ export interface ScheduledTestResult {
 }
 
 export interface CreateScheduledTestPlanRequest {
+  mode?: ScheduledTestMode
   account_id: number
   model_id: string
   cron_expression: string
@@ -2502,6 +2507,7 @@ export interface CreateScheduledTestPlanRequest {
 }
 
 export interface UpdateScheduledTestPlanRequest {
+  mode?: ScheduledTestMode
   model_id?: string
   cron_expression?: string
   enabled?: boolean

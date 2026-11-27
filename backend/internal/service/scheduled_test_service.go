@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -30,6 +31,11 @@ func NewScheduledTestService(
 
 // CreatePlan validates the cron expression, computes next_run_at, and persists the plan.
 func (s *ScheduledTestService) CreatePlan(ctx context.Context, plan *ScheduledTestPlan) (*ScheduledTestPlan, error) {
+	mode, err := validateScheduledTestMode(plan.Mode)
+	if err != nil {
+		return nil, err
+	}
+	plan.Mode = mode
 	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron expression: %w", err)
@@ -55,6 +61,11 @@ func (s *ScheduledTestService) ListPlansByAccount(ctx context.Context, accountID
 
 // UpdatePlan validates cron and updates the plan.
 func (s *ScheduledTestService) UpdatePlan(ctx context.Context, plan *ScheduledTestPlan) (*ScheduledTestPlan, error) {
+	mode, err := validateScheduledTestMode(plan.Mode)
+	if err != nil {
+		return nil, err
+	}
+	plan.Mode = mode
 	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("invalid cron expression: %w", err)
@@ -92,4 +103,18 @@ func computeNextRun(cronExpr string, from time.Time) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return sched.Next(from), nil
+}
+
+// 旧计划和未指定接口的调用继续自动选择；拒绝拼写错误，避免静默测试另一接口。
+func validateScheduledTestMode(mode string) (string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = AccountTestModeDefault
+	}
+	switch mode {
+	case AccountTestModeDefault, AccountTestModeResponses, AccountTestModeChatCompletions:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid test mode: use default, responses or chat_completions")
+	}
 }
