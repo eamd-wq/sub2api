@@ -80,6 +80,12 @@ func (h *OpenAIGatewayHandler) handleRateLimitWaitError(c *gin.Context, err erro
 	if waitErr.QueueFull {
 		message = "All available accounts are currently rate-limited and the server-side waiting queue is full. Please retry later."
 	}
+	if waitErr.ResourcePool {
+		message = "Upstream model resource pool is rate-limited. Please retry after the indicated delay."
+		if waitErr.QueueFull {
+			message = "Upstream model resource pool is rate-limited and the server-side waiting queue is full. Please retry later."
+		}
+	}
 	status, errType := http.StatusTooManyRequests, "rate_limit_error"
 	if waitErr.UpstreamUnavailable || selectionUpstreamModelUnavailablePattern.MatchString(err.Error()) {
 		// 模型路由故障即使耗尽共用等待预算，也不能变成客户端看到的假 429。

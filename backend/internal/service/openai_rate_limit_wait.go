@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ type openAIRateLimitWaitContextKey struct{}
 type OpenAIRateLimitWaitState struct {
 	timeout      time.Duration
 	deadline     time.Time
+	pool         senseNovaPoolBackoff
 	transientIDs map[int64]int // 记录原始状态码，保留路由故障与真实限流的区别。
 }
 
@@ -32,6 +34,7 @@ type OpenAIRateLimitWaitState struct {
 type OpenAIRateLimitWaitError struct {
 	RetryAfter          time.Duration
 	QueueFull           bool
+	ResourcePool        bool // 上游资源池要求退避，不能据此推断其他账号全部不可用。
 	UpstreamUnavailable bool // 等待的原因为上游路由故障时，对外保留 503 语义。
 	cause               error
 }
@@ -60,16 +63,74 @@ func (s *OpenAIRateLimitWaitState) RecordFailover(account *Account, err *Upstrea
 	}
 	delete(s.transientIDs, account.ID)
 	if !account.IsOpenAIApiKey() || err == nil || !err.ShouldRetryNextAccount() || !isOpenAIWaitableModelError(err.StatusCode, err.ResponseBody) {
+		s.pool = senseNovaPoolBackoff{}
 		return false
 	}
 	if s.transientIDs == nil {
 		s.transientIDs = make(map[int64]int)
 	}
+	now := time.Now()
 	if s.deadline.IsZero() {
-		s.deadline = time.Now().Add(s.timeout)
+		s.deadline = now.Add(s.timeout)
 	}
+	s.pool.record(now, account, err, s.timeout)
 	s.transientIDs[account.ID] = err.StatusCode
 	return true
+}
+
+// 资源池限流可能同时影响多个账号。退避只约束本次请求，不给未尝试的账号写冷却。
+type senseNovaPoolBackoff struct {
+	hits           int
+	first, retryAt time.Time
+}
+
+func (p *senseNovaPoolBackoff) record(now time.Time, account *Account, failure *UpstreamFailoverError, budget time.Duration) {
+	if !isSenseNovaPoolLimit(account, failure) {
+		*p = senseNovaPoolBackoff{}
+		return
+	}
+	p.hits++
+	if p.hits == 1 {
+		p.first = now
+	}
+	// 首次拒绝仍可快速切换。连续拒绝时按分钟窗口指数退避，加入错峰；
+	// 预算允许时在首个分钟窗口结束后留一次恢复机会，避免整池瞬间耗尽。
+	var delay time.Duration
+	if p.hits >= 2 {
+		window := min(budget, time.Minute)
+		// 从窗口的 1/32 开始翻倍，上限为半个窗口。
+		step := (window / 32) << min(p.hits-2, 4)
+		delay = step - time.Duration(rand.Float64()*float64(step)/4)
+		if reset := p.first.Add(time.Minute); now.Before(reset) && now.Add(delay).After(reset) {
+			delay = reset.Sub(now) + time.Duration(rand.Intn(501))*time.Millisecond
+		}
+	}
+	// 供应商明确指定的等待时间优先，超过剩余预算时交给调用方处理。
+	hint := failure.UpstreamRetryAfter
+	if hint <= 0 {
+		hint, _ = parseUpstreamRetryAfterDelay(failure.ResponseHeaders, failure.ResponseBody)
+	}
+	if hint > delay {
+		delay = hint
+	}
+	p.retryAt = now.Add(delay)
+}
+
+func isSenseNovaPoolLimit(account *Account, failure *UpstreamFailoverError) bool {
+	if failure.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	base, err := url.Parse(account.GetOpenAIBaseURL())
+	if err != nil || !strings.EqualFold(base.Hostname(), "token.sensenova.cn") {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(ExtractUpstreamErrorMessage(failure.ResponseBody)))
+	for _, marker := range []string{"resource pool tpm exhausted", "resource pool rpm exhausted", "resource pool instance tpm exhausted", "resource pool instance rpm exhausted"} {
+		if strings.HasPrefix(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *OpenAIRateLimitWaitState) upstreamUnavailable(err error) bool {
@@ -225,6 +286,47 @@ func (s *OpenAIGatewayService) selectAccountWithRateLimitWait(
 			s.openaiRateLimitWaiters.Add(-1)
 		}
 	}()
+	// 选号前退避和整池等待共用一个队列名额。此时尚未持有账号并发槽。
+	wait := func(delay time.Duration, waitErr *OpenAIRateLimitWaitError) error {
+		if !queued {
+			if s.openaiRateLimitWaiters.Add(1) > int64(s.cfg.Gateway.Scheduling.RateLimitMaxWaiting) {
+				s.openaiRateLimitWaiters.Add(-1)
+				waitErr.QueueFull = true
+				return waitErr
+			}
+			queued = true
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		return nil
+	}
+	if state != nil && state.pool.hits > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, OpenAIAccountScheduleDecision{}, err
+		}
+		delay := time.Until(state.pool.retryAt)
+		if delay > 0 {
+			poolErr := &OpenAIRateLimitWaitError{
+				RetryAfter:   min(delay, time.Duration(DownstreamRetryAfterMaxSeconds(s.cfg))*time.Second),
+				ResourcePool: true,
+				cause:        ErrNoAvailableAccounts,
+			}
+			if !state.pool.retryAt.Before(state.deadline) {
+				return nil, OpenAIAccountScheduleDecision{}, poolErr
+			}
+			logger.FromContext(ctx).Info("openai.resource_pool_backoff",
+				zap.Int("consecutive_limits", state.pool.hits), zap.Duration("delay", delay))
+			if err := wait(delay, poolErr); err != nil {
+				return nil, OpenAIAccountScheduleDecision{}, err
+			}
+		}
+		state.pool.retryAt = time.Time{}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, OpenAIAccountScheduleDecision{}, err
@@ -273,14 +375,6 @@ func (s *OpenAIGatewayService) selectAccountWithRateLimitWait(
 		if remaining <= 0 {
 			return nil, decision, waitErr
 		}
-		if !queued {
-			if s.openaiRateLimitWaiters.Add(1) > int64(s.cfg.Gateway.Scheduling.RateLimitMaxWaiting) {
-				s.openaiRateLimitWaiters.Add(-1)
-				waitErr.QueueFull = true
-				return nil, decision, waitErr
-			}
-			queued = true
-		}
 		// 使用真实最早重置点；少量随机错峰，避免同一秒恢复时再次形成 RPM/TPM 洪峰。
 		// 不抢占账号槽位，不写出模型内容；总预算跨多轮换号累计，客户端取消可立即打断。
 		delay := time.Until(earliest)
@@ -292,12 +386,8 @@ func (s *OpenAIGatewayService) selectAccountWithRateLimitWait(
 		logger.FromContext(ctx).Info("openai.rpm_tpm_wait",
 			zap.Int("candidate_count", len(candidates)), zap.Duration("delay", delay),
 			zap.Duration("remaining", remaining), zap.Int64("waiting", s.openaiRateLimitWaiters.Load()))
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, decision, ctx.Err()
-		case <-timer.C:
+		if waitFailure := wait(delay, waitErr); waitFailure != nil {
+			return nil, decision, waitFailure
 		}
 		for id, until := range candidates {
 			if _, transient := state.transientIDs[id]; transient && !time.Now().Before(until) {
