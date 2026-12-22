@@ -85,7 +85,7 @@ type senseNovaPoolBackoff struct {
 }
 
 func (p *senseNovaPoolBackoff) record(now time.Time, account *Account, failure *UpstreamFailoverError, budget time.Duration) {
-	if !isSenseNovaPoolLimit(account, failure) {
+	if !p.matches(account, failure) {
 		*p = senseNovaPoolBackoff{}
 		return
 	}
@@ -93,16 +93,29 @@ func (p *senseNovaPoolBackoff) record(now time.Time, account *Account, failure *
 	if p.hits == 1 {
 		p.first = now
 	}
-	// 首次拒绝仍可快速切换。连续拒绝时按分钟窗口指数退避，加入错峰；
-	// 预算允许时在首个分钟窗口结束后留一次恢复机会，避免整池瞬间耗尽。
+	// 首次拒绝可立即切换，第二次短退避。继续耗尽时，仅在窗口中段和
+	// 恢复点各保留一次尝试，避免把整个等待预算耗在密集换号上。
+	window := min(budget, time.Minute)
 	var delay time.Duration
-	if p.hits >= 2 {
-		window := min(budget, time.Minute)
-		// 从窗口的 1/32 开始翻倍，上限为半个窗口。
-		step := (window / 32) << min(p.hits-2, 4)
-		delay = step - time.Duration(rand.Float64()*float64(step)/4)
-		if reset := p.first.Add(time.Minute); now.Before(reset) && now.Add(delay).After(reset) {
-			delay = reset.Sub(now) + time.Duration(rand.Intn(501))*time.Millisecond
+	switch p.hits {
+	case 1:
+		// 第一次仍需遵守下方的 Retry-After。
+	case 2:
+		delay = window / 32
+	case 3:
+		delay = window / 3
+	default:
+		delay = window / 2
+	}
+	if delay > 0 {
+		delay += time.Duration(rand.Float64() * float64(delay) / 8)
+		reset := p.first.Add(window)
+		if budget <= time.Minute {
+			// 短预算无法跨过完整分钟，给最后一次选号留出时间。
+			reset = p.first.Add(window * 7 / 8)
+		}
+		if now.Before(reset) && (p.hits >= 4 || now.Add(delay).After(reset)) {
+			delay = reset.Sub(now) + time.Duration(rand.Float64()*float64(window)/120)
 		}
 	}
 	// 供应商明确指定的等待时间优先，超过剩余预算时交给调用方处理。
@@ -116,7 +129,7 @@ func (p *senseNovaPoolBackoff) record(now time.Time, account *Account, failure *
 	p.retryAt = now.Add(delay)
 }
 
-func isSenseNovaPoolLimit(account *Account, failure *UpstreamFailoverError) bool {
+func (p *senseNovaPoolBackoff) matches(account *Account, failure *UpstreamFailoverError) bool {
 	if failure.StatusCode != http.StatusTooManyRequests {
 		return false
 	}
@@ -125,6 +138,11 @@ func isSenseNovaPoolLimit(account *Account, failure *UpstreamFailoverError) bool
 		return false
 	}
 	msg := strings.ToLower(strings.TrimSpace(ExtractUpstreamErrorMessage(failure.ResponseBody)))
+	// 商汤同一轮会交替返回资源池耗尽和通用 TPM/RPM 提示。后者只延续
+	// 已确认的资源池退避，单独出现时仍按账号限流处理。
+	if p.hits > 0 && strings.HasPrefix(msg, "inference exceeds tpm/rpm limit") {
+		return true
+	}
 	for _, marker := range []string{"resource pool tpm exhausted", "resource pool rpm exhausted", "resource pool instance tpm exhausted", "resource pool instance rpm exhausted"} {
 		if strings.HasPrefix(msg, marker) {
 			return true
