@@ -70,7 +70,7 @@ func doOpenAIProxyFallback(request *http.Request, proxyURL string, account *Acco
 
 func isOpenAIProxyConnectionError(err error) bool {
 	var networkError net.Error
-	return errors.As(err, &networkError) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || classifyUpstreamTransportError(err).Persistent
+	return errors.As(err, &networkError) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || classifyUpstreamTransportError(err) != upstreamTransportTransient
 }
 
 func isOpenAIProxyDirectFallback(c *gin.Context, accountID int64) bool {

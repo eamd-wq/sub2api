@@ -34,15 +34,21 @@ type noAccountErrorClassification struct {
 	ErrType       string
 	Message       string
 	ModelNotFound bool // true when this is a 404 model_not_found classification
+	// RetryAfterSeconds carries the earliest recovery time the gateway could
+	// determine for a temporary availability failure. Zero means unknown; no
+	// Retry-After header is emitted in that case.
+	RetryAfterSeconds int
 }
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
 var selectionUpstreamModelUnavailablePattern = regexp.MustCompile(`\bupstream_model_unavailable=[1-9][0-9]*\b`)
 
+const skipDefaultRetryAfterKey = "skip_default_retry_after"
+
 // ensureRateLimitRetryAfter 只在未提交的 429 缺少重试时间时补充有界兜底。
 // 上游合法值和服务器已计算的精确重置时间优先；容量排队满与上游分钟限流分开退避。
 func ensureRateLimitRetryAfter(c *gin.Context, status int, code string) {
-	if status != http.StatusTooManyRequests || c == nil || c.Writer == nil {
+	if status != http.StatusTooManyRequests || c == nil || c.Writer == nil || c.GetBool(skipDefaultRetryAfterKey) {
 		return
 	}
 	// 先停心跳再检查状态，已提交的 SSE 200 只能在流内报告错误，不能补写 HTTP 头。
@@ -130,9 +136,10 @@ func classifySelectionFailureError(err error, fallback noAccountErrorClassificat
 		return fallback
 	}
 	return noAccountErrorClassification{
-		Status:  http.StatusTooManyRequests,
-		ErrType: "rate_limit_error",
-		Message: "All available accounts are currently rate-limited. Please retry later.",
+		Status:            http.StatusTooManyRequests,
+		ErrType:           "rate_limit_error",
+		Message:           "All available accounts are currently rate-limited. Please retry later.",
+		RetryAfterSeconds: fallback.RetryAfterSeconds,
 	}
 }
 
@@ -196,6 +203,7 @@ func classifyNoAccountError(
 			ModelNotFound: true,
 		}
 	}
+	fallback.RetryAfterSeconds = result.RetryAfterSeconds
 	return fallback
 }
 
@@ -215,10 +223,24 @@ func classifyNoAccountErrorFromGin(
 		ctx = c.Request.Context()
 	}
 	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
+	classification.applyRetryAfter(c)
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
 	return classification
+}
+
+// applyRetryAfter publishes the scheduler-derived recovery hint for temporary
+// availability failures. It never adds the header to a 404 model_not_found or
+// when the recovery time is unknown.
+func (classification noAccountErrorClassification) applyRetryAfter(c *gin.Context) {
+	if c == nil || classification.RetryAfterSeconds <= 0 {
+		return
+	}
+	switch classification.Status {
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable, 529:
+		c.Header("Retry-After", strconv.Itoa(classification.RetryAfterSeconds))
+	}
 }
 
 func classifyOpenAICompatibleNoAccountErrorFromGin(

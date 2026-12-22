@@ -152,6 +152,24 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyBindsNamespacePathToRejec
 	require.False(t, gjson.GetBytes(retryBody, "input.1.namespace").Exists())
 }
 
+func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyStripsExternalMessageNamespace(t *testing.T) {
+	body := []byte(`{"input":[{"type":"function_call_output","id":"fco_1","namespace":"agent","name":"browser_tabs","output":"<tabs/>"},{"type":"function_call_output","call_id":"call_1","namespace":"leftover","name":"exec","output":"ok"}]}`)
+	responseBody := []byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].namespace'.","param":"input[0].namespace"}}`)
+
+	retryBody, _, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, responseBody)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.False(t, gjson.GetBytes(retryBody, "input.0.namespace").Exists())
+	require.Equal(t, "browser_tabs", gjson.GetBytes(retryBody, "input.0.name").String())
+
+	// 带有效 call_id 的普通 function_call_output 不会被此反应式分支处理。
+	ordinaryResp := []byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[1].namespace'.","param":"input[1].namespace"}}`)
+	retryBody, _, changed, err = normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, ordinaryResp)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Nil(t, retryBody)
+}
+
 func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyDoesNotTreatMaxOutputTokensSuggestionAsRejection(t *testing.T) {
 	body := []byte(`{"max_tokens":4096,"max_output_tokens":2048}`)
 	responseBody := []byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: max_tokens. Use max_output_tokens instead."}}`)
@@ -453,7 +471,7 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRemovesModelRejectedPromp
 }
 
 func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRejectsAmbiguousPromptCacheBreakpointErrors(t *testing.T) {
-	body := []byte(`{"prompt_cache_breakpoint":{"type":"message_start"},"input":[{"type":"message","prompt_cache_breakpoint":{"type":"message_end"}}]}`)
+	body := []byte(`{"prompt_cache_breakpoint":{"type":"message_start"},"input":[{"type":"message","prompt_cache_breakpoint":{"type":"message_end"},"content":[{"type":"input_text","text":"hi","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`)
 	tests := []struct {
 		name         string
 		responseBody []byte
@@ -465,6 +483,18 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRejectsAmbiguousPromptCac
 		{
 			name:         "index out of bounds",
 			responseBody: []byte(`{"error":{"code":"invalid_parameter","message":"input[4].prompt_cache_breakpoint is not supported on this model","param":"input[4].prompt_cache_breakpoint"}}`),
+		},
+		{
+			name:         "content path disagrees with param",
+			responseBody: []byte(`{"error":{"code":"invalid_parameter","message":"input[0].content[0].prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
+		},
+		{
+			name:         "content path disagrees on unknown_parameter",
+			responseBody: []byte(`{"error":{"code":"unknown_parameter","message":"input[0].content[0].prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
+		},
+		{
+			name:         "content index out of bounds",
+			responseBody: []byte(`{"error":{"code":"invalid_parameter","message":"input[0].content[5].prompt_cache_breakpoint is not supported on this model","param":"input[0].content[5].prompt_cache_breakpoint"}}`),
 		},
 	}
 
@@ -748,4 +778,92 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyClearsUntypedStatusAtInde
 	require.True(t, changed)
 	require.Equal(t, "keep_a", gjson.GetBytes(retryBody, "input.0.status").String())
 	require.False(t, gjson.GetBytes(retryBody, "input.1.status").Exists())
+}
+
+func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRemovesNestedPromptCacheBreakpoints(t *testing.T) {
+	body := []byte(`{"model":"gpt-6.3-astra","prompt_cache_key":"k1","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","prompt_cache_breakpoint":{"mode":"explicit"},"content":[{"type":"input_text","text":"hi","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"type":"function_call","call_id":"fc_1","name":"echo","arguments":"{\"prompt_cache_breakpoint\":true}"}]}`)
+
+	t.Run("unqualified rejection removes nested breakpoints", func(t *testing.T) {
+		for _, resp := range [][]byte{
+			[]byte(`{"error":{"code":"invalid_parameter","message":"prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
+			[]byte(`{"detail":"prompt_cache_breakpoint is not supported on this model"}`),
+		} {
+			retryBody, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, resp)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.Equal(t, "prompt_cache_breakpoint parameter rejection", reason)
+			require.False(t, gjson.GetBytes(retryBody, "input.0.content.0.prompt_cache_breakpoint").Exists())
+			require.False(t, gjson.GetBytes(retryBody, "input.0.content.1.prompt_cache_breakpoint").Exists())
+			require.False(t, gjson.GetBytes(retryBody, "input.1.prompt_cache_breakpoint").Exists())
+			require.False(t, gjson.GetBytes(retryBody, "input.1.content.0.prompt_cache_breakpoint").Exists())
+			require.Equal(t, "sys1", gjson.GetBytes(retryBody, "input.0.content.0.text").String())
+			require.Equal(t, "sys2", gjson.GetBytes(retryBody, "input.0.content.1.text").String())
+			require.Equal(t, "k1", gjson.GetBytes(retryBody, "prompt_cache_key").String())
+			require.Equal(t, `{"prompt_cache_breakpoint":true}`, gjson.GetBytes(retryBody, "input.2.arguments").String())
+		}
+	})
+
+	t.Run("indexed content rejection clears content breakpoints in one pass", func(t *testing.T) {
+		for _, resp := range [][]byte{
+			[]byte(`{"error":{"code":"invalid_parameter","message":"input[0].content[0].prompt_cache_breakpoint is not supported on this model","param":"input[0].content[0].prompt_cache_breakpoint"}}`),
+			[]byte(`{"error":{"code":"invalid_request_error","message":"input[0].content[1].prompt_cache_breakpoint is not supported on this model"}}`),
+			[]byte(`{"error":{"code":"unknown_parameter","message":"Unknown parameter: 'input[0].content[0].prompt_cache_breakpoint'.","param":"input[0].content[0].prompt_cache_breakpoint"}}`),
+		} {
+			retryBody, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, resp)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.Equal(t, "indexed content prompt_cache_breakpoint parameter rejection", reason)
+			require.False(t, gjson.GetBytes(retryBody, "input.0.content.0.prompt_cache_breakpoint").Exists())
+			require.False(t, gjson.GetBytes(retryBody, "input.0.content.1.prompt_cache_breakpoint").Exists())
+			require.False(t, gjson.GetBytes(retryBody, "input.1.content.0.prompt_cache_breakpoint").Exists())
+			require.True(t, gjson.GetBytes(retryBody, "input.1.prompt_cache_breakpoint").Exists())
+			require.Equal(t, `{"prompt_cache_breakpoint":true}`, gjson.GetBytes(retryBody, "input.2.arguments").String())
+		}
+	})
+}
+
+func TestOpenAIGatewayService_OAuthStripsNestedPromptCacheBreakpoints(t *testing.T) {
+	body := []byte(`{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"copilot-key","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
+	}}
+
+	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
+		context.Background(),
+		newOpenAIRejectedFieldTestContext(body),
+		newOpenAIOAuthNamespaceTestAccount(),
+		body,
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 1)
+	require.Equal(t, "developer", gjson.GetBytes(upstream.bodies[0], "input.0.role").String())
+	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.0.prompt_cache_breakpoint").Exists())
+	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.1.prompt_cache_breakpoint").Exists())
+	require.Equal(t, "sys1", gjson.GetBytes(upstream.bodies[0], "input.0.content.0.text").String())
+	require.Equal(t, "sys2", gjson.GetBytes(upstream.bodies[0], "input.0.content.1.text").String())
+}
+
+func TestOpenAIGatewayService_APIKeyRetriesRejectedNestedPromptCacheBreakpoints(t *testing.T) {
+	body := []byte(`{"model":"gpt-6.3-astra","stream":false,"prompt_cache_key":"copilot-key","input":[{"role":"system","content":[{"type":"input_text","text":"sys1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"code":"invalid_parameter","message":"prompt_cache_breakpoint is not supported on this model","param":"prompt_cache_breakpoint"}}`),
+		newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"output":[],"usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":0}}}`),
+	}}
+
+	result, err := newOpenAIRejectedFieldTestService(upstream).Forward(
+		context.Background(),
+		newOpenAIRejectedFieldTestContext(body),
+		newOpenAIRejectedFieldTestAccount(),
+		body,
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.bodies, 2)
+	require.True(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.0.prompt_cache_breakpoint").Exists())
+	require.True(t, gjson.GetBytes(upstream.bodies[0], "input.0.content.1.prompt_cache_breakpoint").Exists())
+	require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.content.0.prompt_cache_breakpoint").Exists())
+	require.False(t, gjson.GetBytes(upstream.bodies[1], "input.0.content.1.prompt_cache_breakpoint").Exists())
 }
