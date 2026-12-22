@@ -85,7 +85,7 @@ type senseNovaPoolBackoff struct {
 }
 
 func (p *senseNovaPoolBackoff) record(now time.Time, account *Account, failure *UpstreamFailoverError, budget time.Duration) {
-	if !p.matches(account, failure) {
+	if !matchesSenseNovaPoolLimit(account, failure, p.hits > 0) {
 		*p = senseNovaPoolBackoff{}
 		return
 	}
@@ -129,18 +129,22 @@ func (p *senseNovaPoolBackoff) record(now time.Time, account *Account, failure *
 	p.retryAt = now.Add(delay)
 }
 
-func (p *senseNovaPoolBackoff) matches(account *Account, failure *UpstreamFailoverError) bool {
-	if failure.StatusCode != http.StatusTooManyRequests {
+func isSenseNovaAPIKey(account *Account) bool {
+	if account == nil || !account.IsOpenAIApiKey() {
 		return false
 	}
 	base, err := url.Parse(account.GetOpenAIBaseURL())
-	if err != nil || !strings.EqualFold(base.Hostname(), "token.sensenova.cn") {
+	return err == nil && strings.EqualFold(base.Hostname(), "token.sensenova.cn")
+}
+
+func matchesSenseNovaPoolLimit(account *Account, failure *UpstreamFailoverError, allowMixed bool) bool {
+	if failure.StatusCode != http.StatusTooManyRequests || !isSenseNovaAPIKey(account) {
 		return false
 	}
 	msg := strings.ToLower(strings.TrimSpace(ExtractUpstreamErrorMessage(failure.ResponseBody)))
 	// 商汤同一轮会交替返回资源池耗尽和通用 TPM/RPM 提示。后者只延续
 	// 已确认的资源池退避，单独出现时仍按账号限流处理。
-	if p.hits > 0 && strings.HasPrefix(msg, "inference exceeds tpm/rpm limit") {
+	if allowMixed && strings.HasPrefix(msg, "inference exceeds tpm/rpm limit") {
 		return true
 	}
 	for _, marker := range []string{"resource pool tpm exhausted", "resource pool rpm exhausted", "resource pool instance tpm exhausted", "resource pool instance rpm exhausted"} {

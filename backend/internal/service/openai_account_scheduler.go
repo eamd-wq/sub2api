@@ -194,7 +194,10 @@ type openAIAccountRuntimeStats struct {
 	accountCount atomic.Int64
 }
 
+const openAISchedulerEWMAAlpha = 0.2
+
 type openAIAccountRuntimeStat struct {
+	poolScores        atomic.Pointer[senseNovaPoolScores]
 	errorRateEWMABits atomic.Uint64
 	ttftEWMABits      atomic.Uint64
 }
@@ -240,7 +243,7 @@ func (s *openAIAccountRuntimeStats) report(accountID int64, success bool, firstT
 	if s == nil || accountID <= 0 {
 		return
 	}
-	const alpha = 0.2
+	const alpha = openAISchedulerEWMAAlpha
 	stat := s.loadOrCreate(accountID)
 
 	errorSample := 1.0
@@ -269,7 +272,7 @@ func (s *openAIAccountRuntimeStats) report(accountID int64, success bool, firstT
 	}
 }
 
-func (s *openAIAccountRuntimeStats) snapshot(accountID int64) (errorRate float64, ttft float64, hasTTFT bool) {
+func (s *openAIAccountRuntimeStats) snapshot(accountID int64, target ...senseNovaPoolTarget) (errorRate float64, ttft float64, hasTTFT bool) {
 	if s == nil || accountID <= 0 {
 		return 0, 0, false
 	}
@@ -282,6 +285,10 @@ func (s *openAIAccountRuntimeStats) snapshot(accountID int64) (errorRate float64
 		return 0, 0, false
 	}
 	errorRate = clamp01(math.Float64frombits(stat.errorRateEWMABits.Load()))
+	if scores := stat.poolScores.Load(); scores != nil && len(target) > 0 {
+		// 账号自身故障和当前模型的容量压力取较高者，避免叠加扣分。
+		errorRate = math.Max(errorRate, scores.rate(target[0]))
+	}
 	ttftValue := math.Float64frombits(stat.ttftEWMABits.Load())
 	if math.IsNaN(ttftValue) {
 		return errorRate, 0, false
@@ -592,7 +599,8 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		return nil, false, nil
 	}
 	escapeCfg := s.service.openAIStickyEscapeConfig()
-	if reason, errorRate, ttft, shouldEscape := s.shouldEscapeStickyAccount(accountID, escapeCfg); shouldEscape && !req.DisableStickyEscape {
+	target := senseNovaPoolTarget{account, req.RequestedModel, req.RequireCompact}
+	if reason, errorRate, ttft, shouldEscape := s.shouldEscapeStickyAccount(accountID, escapeCfg, target); shouldEscape && !req.DisableStickyEscape {
 		slog.Info("sticky_escape_triggered",
 			"account_id", accountID,
 			"reason", reason,
@@ -620,7 +628,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	// WaitPlan.MaxConcurrency 使用 Concurrency（非 EffectiveLoadFactor），因为 WaitPlan 控制的是 Redis 实际并发槽位等待。
 	if s.service.concurrencyService != nil {
 		if escapeCfg.enabled && !req.DisableStickyEscape && acquireErr == nil && result != nil && !result.Acquired {
-			errorRate, ttft, _ := s.stats.snapshot(accountID)
+			errorRate, ttft, _ := s.stats.snapshot(accountID, target)
 			slog.Info("sticky_escape_triggered",
 				"account_id", accountID,
 				"reason", "concurrency_full",
@@ -649,11 +657,11 @@ func openAIAccountSchedulingPriority(account *Account) int {
 	return account.Priority
 }
 
-func (s *defaultOpenAIAccountScheduler) shouldEscapeStickyAccount(accountID int64, cfg openAIStickyEscapeConfig) (reason string, errorRate float64, ttft float64, shouldEscape bool) {
+func (s *defaultOpenAIAccountScheduler) shouldEscapeStickyAccount(accountID int64, cfg openAIStickyEscapeConfig, target ...senseNovaPoolTarget) (reason string, errorRate float64, ttft float64, shouldEscape bool) {
 	if !cfg.enabled || s == nil || s.stats == nil || accountID <= 0 {
 		return "", 0, 0, false
 	}
-	errorRate, ttft, hasTTFT := s.stats.snapshot(accountID)
+	errorRate, ttft, hasTTFT := s.stats.snapshot(accountID, target...)
 	if hasTTFT && ttft > cfg.ttftMs {
 		return "ttft", errorRate, ttft, true
 	}
@@ -881,7 +889,8 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 		}
 		errorRate, ttft, hasTTFT := 0.0, 0.0, false
 		if s.stats != nil {
-			errorRate, ttft, hasTTFT = s.stats.snapshot(account.ID)
+			target := senseNovaPoolTarget{account, req.RequestedModel, req.RequireCompact}
+			errorRate, ttft, hasTTFT = s.stats.snapshot(account.ID, target)
 		}
 		allCandidates = append(allCandidates, openAIAccountCandidateScore{
 			account:   account,
@@ -2638,6 +2647,13 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		return false
 	}
 	accountID := account.ID
+	if !success && len(observedErr) > 0 && isSenseNovaPoolFailure(account, observedErr[0]) {
+		// 保留已有的模型冷却和请求退避，资源池拒绝不触发账号级熔断。
+		if accountID > 0 && s.getOpenAIAccountScheduler(context.Background()) != nil {
+			s.openaiAccountStats.loadOrCreate(accountID).recordPoolResult(model, false)
+		}
+		return false
+	}
 	healthTripped := false
 	if s != nil && s.rateLimitService != nil {
 		if success {
@@ -2655,6 +2671,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		return healthTripped
 	}
 	scheduler.ReportResult(accountID, success, firstTokenMs)
+	if success && accountID > 0 && account.IsOpenAIApiKey() {
+		s.openaiAccountStats.loadOrCreate(accountID).recordPoolResult(model, true)
+	}
 	return healthTripped
 }
 
@@ -2662,6 +2681,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 // scheduler-result path, for example after semantic response bytes were sent.
 func (s *OpenAIGatewayService) ObserveOpenAIAccountHealthFailure(ctx context.Context, account *Account, observedErr error) bool {
 	if s == nil || s.rateLimitService == nil || account == nil || observedErr == nil {
+		return false
+	}
+	if isSenseNovaPoolFailure(account, observedErr) {
 		return false
 	}
 	return s.rateLimitService.ObserveOpenAIAPIKeyHealthFailure(ctx, account, observedErr)
